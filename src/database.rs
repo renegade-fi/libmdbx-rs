@@ -6,6 +6,7 @@ use crate::{
 };
 use libc::c_uint;
 use mem::size_of;
+use rand::distr::uniform::SampleRange;
 use sealed::sealed;
 #[cfg(windows)]
 use std::ffi::OsStr;
@@ -331,7 +332,8 @@ where
                 .unwrap();
             let res = rx.recv().unwrap();
             if let Err(Error::Busy) = &res {
-                sleep(Duration::from_millis(250));
+                let random_delay_ms = (5..=20).sample_single(&mut rand::rng()).unwrap();
+                sleep(Duration::from_millis(random_delay_ms));
                 continue;
             }
 
