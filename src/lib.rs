@@ -6,7 +6,8 @@ pub use crate::{
     codec::*,
     cursor::{Cursor, IntoIter, Iter, IterDup},
     database::{
-        Database, DatabaseKind, DatabaseOptions, Info, NoWriteMap, PageSize, Stat, WriteMap,
+        DEFAULT_RW_BEGIN_TIMEOUT, Database, DatabaseKind, DatabaseOptions, Info, NoWriteMap,
+        PageSize, Stat, WriteMap,
     },
     error::{Error, Result},
     flags::*,

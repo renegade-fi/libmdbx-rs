@@ -158,6 +158,12 @@ where
         let result = if K::ONLY_CLEAN {
             mdbx_result(unsafe { ffi::mdbx_txn_commit_ex(txn, ptr::null_mut()) })
         } else {
+            // INVARIANT: a read-write commit must remain fully blocking, with no
+            // timeout. The commit may complete inside MDBX after a hypothetical
+            // timeout fires, and reporting an error for a transaction that was
+            // actually committed would be a consistency regression. Only `begin`
+            // is bounded (see `Database::begin_rw_txn`), because a timed-out
+            // begin provably creates no transaction.
             let (sender, rx) = sync_channel(0);
             self.db
                 .txn_manager

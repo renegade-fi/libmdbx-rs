@@ -32,6 +32,15 @@ pub enum Error {
     InvalidValue,
     Access,
     TooLarge,
+    /// Timed out waiting to begin a read-write transaction.
+    ///
+    /// Returned by [`Database::begin_rw_txn`](crate::Database::begin_rw_txn)
+    /// when the transaction manager did not produce a transaction within the
+    /// configured timeout (see
+    /// [`DatabaseOptions::rw_begin_timeout`](crate::DatabaseOptions::rw_begin_timeout)).
+    /// No MDBX transaction exists when this error is returned, so it is always
+    /// safe to retry.
+    BeginTimeout,
     DecodeError(Box<dyn std::error::Error + Send + Sync + 'static>),
     Other(c_int),
 }
@@ -113,6 +122,9 @@ impl fmt::Display for Error {
     fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Error::DecodeError(reason) => write!(fmt, "{reason}"),
+            Error::BeginTimeout => {
+                write!(fmt, "timed out waiting to begin a read-write transaction")
+            }
             other => {
                 write!(fmt, "{}", unsafe {
                     let err = ffi::mdbx_strerror(other.to_err_code());

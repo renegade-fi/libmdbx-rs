@@ -21,10 +21,23 @@ use std::{
     ops::Deref,
     path::Path,
     ptr, result,
-    sync::mpsc::{SyncSender, sync_channel},
+    sync::mpsc::{RecvTimeoutError, SyncSender, TrySendError, sync_channel},
     thread::sleep,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// The default value for [`DatabaseOptions::rw_begin_timeout`].
+///
+/// Deliberately generous: normal operation should never hit it. The timeout
+/// exists to convert an unbounded, silent park in
+/// [`Database::begin_rw_txn`] (e.g. a stalled transaction manager, or a
+/// read-write transaction held open indefinitely elsewhere) into a loud
+/// [`Error::BeginTimeout`].
+pub const DEFAULT_RW_BEGIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The interval at which [`Database::begin_rw_txn`] polls the transaction
+/// manager channel when the manager is busy with another request.
+const BEGIN_SEND_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 #[cfg(windows)]
 /// Adding a 'missing' trait from windows OsStrExt
@@ -89,6 +102,8 @@ where
 {
     inner: DbPtr,
     pub(crate) txn_manager: Option<SyncSender<TxnManagerMessage>>,
+    /// The maximum time `begin_rw_txn` waits for a read-write transaction
+    rw_begin_timeout: Duration,
     _marker: PhantomData<E>,
 }
 
@@ -112,6 +127,11 @@ pub struct DatabaseOptions {
     pub no_meminit: bool,
     pub coalesce: bool,
     pub liforeclaim: bool,
+    /// The maximum time [`Database::begin_rw_txn`] waits to begin a read-write
+    /// transaction before returning [`Error::BeginTimeout`].
+    ///
+    /// Defaults to [`DEFAULT_RW_BEGIN_TIMEOUT`] when unset.
+    pub rw_begin_timeout: Option<Duration>,
 }
 
 impl DatabaseOptions {
@@ -247,6 +267,7 @@ where
         let mut db = Database {
             inner: DbPtr(db),
             txn_manager: None,
+            rw_begin_timeout: options.rw_begin_timeout.unwrap_or(DEFAULT_RW_BEGIN_TIMEOUT),
             _marker: PhantomData,
         };
 
@@ -265,20 +286,28 @@ where
                             } => {
                                 let e = e;
                                 let mut txn: *mut ffi::MDBX_txn = ptr::null_mut();
-                                sender
-                                    .send(
-                                        mdbx_result(unsafe {
-                                            ffi::mdbx_txn_begin_ex(
-                                                e.0,
-                                                parent.0,
-                                                flags,
-                                                &mut txn,
-                                                ptr::null_mut(),
-                                            )
-                                        })
-                                        .map(|_| TxnPtr(txn)),
+                                let res = mdbx_result(unsafe {
+                                    ffi::mdbx_txn_begin_ex(
+                                        e.0,
+                                        parent.0,
+                                        flags,
+                                        &mut txn,
+                                        ptr::null_mut(),
                                     )
-                                    .unwrap()
+                                })
+                                .map(|_| TxnPtr(txn));
+                                // If the requester gave up waiting (its begin
+                                // timed out), abort any transaction that was
+                                // created rather than leaking it; a leaked
+                                // read-write transaction would block all
+                                // future writers
+                                if let Err(send_err) = sender.send(res) {
+                                    if let Ok(txn) = send_err.0 {
+                                        unsafe {
+                                            ffi::mdbx_txn_abort(txn.0);
+                                        }
+                                    }
+                                }
                             }
                             TxnManagerMessage::Abort { tx, sender } => {
                                 sender
@@ -318,20 +347,62 @@ where
     }
 
     /// Create a read-write transaction for use with the database. This method will block while
-    /// there are any other read-write transactions open on the database.
+    /// there are any other read-write transactions open on the database, up to the configured
+    /// [`DatabaseOptions::rw_begin_timeout`].
+    ///
+    /// Returns [`Error::BeginTimeout`] if no transaction could be begun within the timeout.
+    /// This bounds every phase of the begin: handing the request to the transaction manager,
+    /// waiting for its reply, and retrying while another read-write transaction is open
+    /// ([`Error::Busy`]). On timeout no MDBX transaction exists, so the error is always safe
+    /// to retry.
     pub fn begin_rw_txn(&self) -> Result<Transaction<'_, RW, E>> {
         let sender = self.txn_manager.as_ref().ok_or(Error::Access)?;
+        let deadline = Instant::now() + self.rw_begin_timeout;
         let txn = loop {
+            // Hand the begin request to the transaction manager. The channel is a
+            // rendezvous channel, so a blocking `send` would park indefinitely if the
+            // manager is stalled inside an MDBX call; poll with `try_send` instead so
+            // the deadline also bounds this phase.
             let (tx, rx) = sync_channel(0);
-            sender
-                .send(TxnManagerMessage::Begin {
-                    parent: TxnPtr(ptr::null_mut()),
-                    flags: RW::OPEN_FLAGS,
-                    sender: tx,
-                })
-                .unwrap();
-            let res = rx.recv().unwrap();
+            let mut msg = TxnManagerMessage::Begin {
+                parent: TxnPtr(ptr::null_mut()),
+                flags: RW::OPEN_FLAGS,
+                sender: tx,
+            };
+            loop {
+                match sender.try_send(msg) {
+                    Ok(()) => break,
+                    Err(TrySendError::Full(m)) => {
+                        if Instant::now() >= deadline {
+                            return Err(Error::BeginTimeout);
+                        }
+                        msg = m;
+                        sleep(BEGIN_SEND_POLL_INTERVAL);
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        panic!("the transaction manager channel disconnected")
+                    }
+                }
+            }
+
+            // Wait for the manager's reply, bounded by the remaining deadline. If this
+            // times out, the manager's reply `send` fails and the manager aborts any
+            // transaction it created, so nothing is leaked.
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            let res = match rx.recv_timeout(timeout) {
+                Ok(res) => res,
+                Err(RecvTimeoutError::Timeout) => return Err(Error::BeginTimeout),
+                Err(RecvTimeoutError::Disconnected) => {
+                    panic!("the transaction manager channel disconnected")
+                }
+            };
+
+            // The manager returns `Busy` while another read-write transaction is open;
+            // back off and retry until the deadline elapses
             if let Err(Error::Busy) = &res {
+                if Instant::now() >= deadline {
+                    return Err(Error::BeginTimeout);
+                }
                 let random_delay_ms = (5..=20).sample_single(&mut rand::rng()).unwrap();
                 sleep(Duration::from_millis(random_delay_ms));
                 continue;
